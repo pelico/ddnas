@@ -5,9 +5,12 @@ package admin
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +22,7 @@ import (
 )
 
 const sessionCookie = "ddnas_admin"
+
 // 会话有效期：90 天。原 12 小时太短，用户反馈登录太频繁。
 // 配合 loggedIn 里的滑动续期：每次活跃请求都把过期时间往后推，
 // 长期使用的 App/Web 不会突然掉线；仅 90 天不访问才需重新登录。
@@ -26,15 +30,19 @@ const sessionTTL = 90 * 24 * time.Hour
 
 // Admin 配置控制台。
 type Admin struct {
-	store    *config.Store
-	adapters []plugin.Adapter // 仅用于读取 ConfigSchema（静态）
-	reload   func()
-	sessions sync.Map         // token -> expiry
+	store       *config.Store
+	adapters    []plugin.Adapter // 仅用于读取 ConfigSchema（静态）
+	reload      func()
+	sessions    sync.Map // sha256(token) -> expiry time.Time
+	sessionPath string   // 会话索引落盘文件（只存 token 哈希，勿存明文）
 }
 
 // New 构造 Admin。adapters 为 plugin.Build() 结果；reload 为热重载回调。
 func New(store *config.Store, adapters []plugin.Adapter, reload func()) *Admin {
-	return &Admin{store: store, adapters: adapters, reload: reload}
+	a := &Admin{store: store, adapters: adapters, reload: reload,
+		sessionPath: filepath.Join(filepath.Dir(store.Path()), "sessions.json")}
+	a.loadSessions() // 容器重启后恢复持久化的登录会话
+	return a
 }
 
 // Mount 将控制台路由注册到 mux。
@@ -172,7 +180,8 @@ func (a *Admin) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (a *Admin) handleLogout(w http.ResponseWriter, r *http.Request) {
 	c, err := r.Cookie(sessionCookie)
 	if err == nil {
-		a.sessions.Delete(c.Value)
+		a.sessions.Delete(sessionHash(c.Value))
+		a.persistSessions()
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
 	http.Redirect(w, r, "/admin/login", http.StatusFound)
@@ -258,7 +267,7 @@ func (a *Admin) handleAdapter(w http.ResponseWriter, r *http.Request) {
 	if err := a.store.Save(cfg); err != nil {
 		render(w, "adapter", map[string]any{
 			"Title": name, "Name": name, "Capabilities": strings.Join(ad.Capabilities(), ", "),
-			"Error": err.Error(),
+			"Error":  err.Error(),
 			"Fields": buildFields(ad, saved),
 		})
 		return
@@ -350,9 +359,58 @@ func (a *Admin) handleConnection(w http.ResponseWriter, r *http.Request) {
 
 // --- session helpers ---
 
+// sessionHash 把会话 token 单向哈希后才进内存/磁盘（哈希不可逆），
+// 即使 sessions.json 泄露也无法凭哈希还原 token 冒用会话。
+func sessionHash(tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return hex.EncodeToString(sum[:])
+}
+
+// loadSessions 启动时从磁盘加载已持久化的会话，实现容器重启后免重登。
+func (a *Admin) loadSessions() {
+	data, err := os.ReadFile(a.sessionPath)
+	if err != nil {
+		return // 首启或文件缺失：空会话
+	}
+	var m map[string]time.Time
+	if json.Unmarshal(data, &m) != nil {
+		return
+	}
+	now := time.Now()
+	for hash, exp := range m {
+		if exp.After(now) {
+			a.sessions.Store(hash, exp)
+		}
+	}
+}
+
+// persistSessions 把当前所有有效会话（token 哈希 -> 过期时间）原子写盘。
+// 会话本身每次变更即同步落盘，写盘失败仅放弃本次，不影响请求结果。
+func (a *Admin) persistSessions() {
+	m := map[string]time.Time{}
+	a.sessions.Range(func(k, v any) bool {
+		hash, _ := k.(string)
+		exp, _ := v.(time.Time)
+		if exp.After(time.Now()) {
+			m[hash] = exp
+		}
+		return true
+	})
+	data, err := json.Marshal(m)
+	if err != nil {
+		return
+	}
+	tmp := a.sessionPath + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, a.sessionPath)
+}
+
 func (a *Admin) setSession(w http.ResponseWriter) {
 	tok := randToken(24)
-	a.sessions.Store(tok, time.Now().Add(sessionTTL))
+	a.sessions.Store(sessionHash(tok), time.Now().Add(sessionTTL))
+	a.persistSessions()
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(sessionTTL.Seconds())})
 }
 
@@ -361,20 +419,23 @@ func (a *Admin) loggedIn(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	v, ok := a.sessions.Load(c.Value)
+	hash := sessionHash(c.Value)
+	v, ok := a.sessions.Load(hash)
 	if !ok {
 		return false
 	}
 	exp, _ := v.(time.Time)
 	now := time.Now()
 	if now.After(exp) {
-		a.sessions.Delete(c.Value)
+		a.sessions.Delete(hash)
+		a.persistSessions()
 		return false
 	}
 	// 滑动续期：剩余有效期不足一半时，把过期时间往后推一个完整 TTL。
 	// 避免长时间活跃的用户/App 在使用中途（如备份进行中）session 突然过期。
 	if exp.Sub(now) < sessionTTL/2 {
-		a.sessions.Store(c.Value, now.Add(sessionTTL))
+		a.sessions.Store(hash, now.Add(sessionTTL))
+		a.persistSessions()
 	}
 	return true
 }
