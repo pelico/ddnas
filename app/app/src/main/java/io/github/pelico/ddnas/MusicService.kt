@@ -58,6 +58,25 @@ class MusicService : Service() {
     private var consecutiveErrors = 0
     private val MAX_CONSECUTIVE_ERRORS = 3
 
+    // ---------- seek 安全护栏 ----------
+    // 冷启动时 play() 调 setMediaItems+prepare() 是异步的：内部线程处理完成前
+    // （STATE_IDLE、timeline 还是 masked 状态）任何 seekTo/seekToNext 都可能命中
+    // media3 内部状态竞态 → PlaylistTimeline.getPeriodByUid ClassCastException /
+    // PositionInfo IllegalArgumentException，进程直接闪退（同类生产崩溃见
+    // pocket-casts-android#5380：冷启动+立即 seek 稳定复现）。
+    // 策略：timelineReady=false（prepare 发出后还没到过 BUFFERING/READY）期间，
+    // seek 一律不直接执行——记录 pending 意图，等 READY 后补执行。
+    // 顺带修复"刚开始加载时拖进度条被静默忽略"的体验问题。
+    private var timelineReady = false
+    private var pendingSeekPercent = -1   // -1=无
+    private var pendingSeekTrackIndex = -1 // -1=无
+
+    /** seek 调用是否安全（timeline 已就绪且非错误后的 IDLE） */
+    private fun seekSafe(): Boolean {
+        val p = player ?: return false
+        return timelineReady && p.playbackState != Player.STATE_IDLE
+    }
+
     // 播放进度定时推送：等价于 Web 端 Audio.timeupdate 事件
     // 节能退避：UI 可见时 1s 推（进度条流畅）；App 切后台时逐级退避到 5s→10s→30s，
     // 后台仍保留推送（非完全停）以便切歌时 UI 能在 ≤30s 内同步，且不依赖前台。
@@ -97,6 +116,11 @@ class MusicService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // START_STICKY 被系统重启（intent==null）或裸 startForegroundService（无 action）时，
+        // 必须 5s 内调 startForeground，否则系统以 RemoteServiceException 直接杀进程（闪退）。
+        if (intent?.action == null) {
+            startForeground(NOTIF_ID, buildNotification("播放"))
+        }
         when (intent?.action) {
             ACTION_PLAY -> resumePlayer()
             ACTION_PAUSE -> pausePlayer()
@@ -132,6 +156,7 @@ class MusicService : Service() {
         requestAudioFocus()
         initPlayerIfNeeded()
         val items = tracks.map { MediaItem.fromUri(it.url) }
+        timelineReady = false   // 冷启动空窗期重新开启：prepare 处理完成前禁止 seek
         player?.apply {
             setMediaItems(items, index, 0)
             prepare()
@@ -145,10 +170,26 @@ class MusicService : Service() {
         // 刷新 cookie：App 后台一段时间后 NAS 会话可能过期，旧 cookie 401 导致加载失败
         if (cookie.isNotEmpty()) refreshCookie(cookie)
         currentIndex = index
-        player?.seekTo(index, 0)
-        player?.playWhenReady = true
         // 重置连续错误计数：用户主动切歌视为新一轮尝试
         consecutiveErrors = 0
+        val p = player
+        if (p == null || !seekSafe()) {
+            // 冷启动/加载中：timeline 未就绪，seekTo(index,0) 会命中 media3 内部竞态崩溃，
+            // 记录意图等 READY 后补执行（applyPendingSeek）
+            pendingSeekTrackIndex = index
+            pendingSeekPercent = -1
+            p?.playWhenReady = true
+        } else {
+            pendingSeekTrackIndex = -1
+            pendingSeekPercent = -1
+            try {
+                p.seekTo(index, 0)
+                p.playWhenReady = true
+            } catch (e: Exception) {
+                // media3 seekTo 在内部状态不一致时可同步抛 ClassCastException/IAE，兜底不闪退
+                Log.w(TAG, "playAt seek fail", e)
+            }
+        }
         updateNotification(playlist[index].name)
         notifyState()
     }
@@ -164,20 +205,44 @@ class MusicService : Service() {
     }
 
     fun nextTrack() {
-        player?.seekToNext()
+        val p = player ?: return
+        if (!seekSafe()) return   // 冷启动加载空窗期切歌无意义，等 READY 后 UI 可再操作
+        try {
+            p.seekToNext()
+        } catch (e: Exception) {
+            Log.w(TAG, "seekToNext fail", e)
+        }
         notifyState()
     }
 
     fun prevTrack() {
-        player?.seekToPrevious()
+        val p = player ?: return
+        if (!seekSafe()) return
+        try {
+            p.seekToPrevious()
+        } catch (e: Exception) {
+            Log.w(TAG, "seekToPrevious fail", e)
+        }
         notifyState()
     }
 
     /** percent: 0~100 */
     fun seekToPercent(percent: Int) {
         val p = player ?: return
+        val pct = percent.coerceIn(0, 100)
+        if (!seekSafe()) {
+            // 冷启动/加载中：记录意图，READY 后补执行（此前是静默忽略）
+            pendingSeekPercent = pct
+            pendingSeekTrackIndex = -1
+            return
+        }
         val dur = p.duration
-        if (dur > 0) p.seekTo((dur * percent / 100).toLong())
+        if (dur <= 0) return   // 时长未知（未解析/直播流），无法按百分比定位
+        try {
+            p.seekTo(dur * pct / 100)
+        } catch (e: Exception) {
+            Log.w(TAG, "seekToPercent fail", e)
+        }
     }
 
     /**
@@ -231,6 +296,29 @@ class MusicService : Service() {
 
     // ---------- 内部 ----------
 
+    /** READY 后补执行加载中记录的 seek：先切歌（pendingSeekTrackIndex）再按百分比定位 */
+    private fun applyPendingSeek() {
+        val p = player ?: return
+        val track = pendingSeekTrackIndex
+        val percent = pendingSeekPercent
+        pendingSeekTrackIndex = -1
+        pendingSeekPercent = -1
+        if (track < 0 && percent < 0) return
+        try {
+            if (track >= 0 && track < playlist.size) {
+                val dur = p.duration
+                val pos = if (percent >= 0 && dur > 0) dur * percent / 100 else 0L
+                p.seekTo(track, pos)
+            } else if (percent >= 0) {
+                val dur = p.duration
+                if (dur > 0) p.seekTo(dur * percent / 100)
+            }
+            notifyState()
+        } catch (e: Exception) {
+            Log.w(TAG, "applyPendingSeek fail", e)
+        }
+    }
+
     private fun initPlayerIfNeeded() {
         if (player != null) return
         val client = buildAuthedClient()
@@ -242,6 +330,14 @@ class MusicService : Service() {
             .also { p ->
                 p.repeatMode = Player.REPEAT_MODE_ALL
                 p.addListener(object : Player.Listener {
+                    override fun onPlaybackStateChanged(state: Int) {
+                        // prepare 处理完成（进入 BUFFERING/READY）后 timeline 才算就绪，
+                        // 之后的 seek 才安全；READY 时补执行加载中记录的 pending seek
+                        if (state == Player.STATE_BUFFERING || state == Player.STATE_READY) {
+                            timelineReady = true
+                        }
+                        if (state == Player.STATE_READY) applyPendingSeek()
+                    }
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
                         notifyState()
                         updateNotification(playlist.getOrNull(p.currentMediaItemIndex)?.name ?: "")
@@ -268,8 +364,14 @@ class MusicService : Service() {
                             player?.playWhenReady = false
                             notifyState()
                         } else {
-                            // 单次错误（偶发网络抖动）：跳下一首重试
-                            nextTrack()
+                            // 单次错误（偶发网络抖动）：跳下一首重试。
+                            // seekToNext 包 try/catch：出错时 timeline 可能异常，同步异常兜底不闪退
+                            try {
+                                player?.seekToNext()
+                            } catch (e: Exception) {
+                                Log.w(TAG, "auto skip next fail", e)
+                            }
+                            notifyState()
                         }
                     }
                 })
@@ -310,7 +412,15 @@ class MusicService : Service() {
                 override fun onSkipToNext() { nextTrack() }
                 override fun onSkipToPrevious() { prevTrack() }
                 override fun onStop() { stopMusic() }
-                override fun onSeekTo(pos: Long) { player?.seekTo(pos) }
+                override fun onSeekTo(pos: Long) {
+                    val p = player ?: return
+                    if (!seekSafe()) return   // 锁屏/蓝牙耳机拖进度：冷启动空窗期忽略
+                    try {
+                        p.seekTo(pos)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "session seekTo fail", e)
+                    }
+                }
             })
             isActive = true
         }
@@ -423,6 +533,11 @@ class MusicService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // 清理静态引用：否则 JS 桥/companion play() 会拿到已销毁的 Service 实例，
+        // 在死对象上调 startForeground/控制方法
+        if (MusicService.instance === this) {
+            MusicService.instance = null
+        }
         progressHandler.removeCallbacks(progressRunnable)
         progressHandler.removeCallbacks(notifyRunnable)
         sleepRunnable?.let { progressHandler.removeCallbacks(it) }
@@ -462,13 +577,16 @@ class MusicService : Service() {
             } else {
                 context.startService(intent)
             }
-            // 等 Service onCreate 后调用 play（Service 启动是异步的，这里用 post 轮询）
+            // 等 Service onCreate 后调用 play（Service 启动是异步的，这里用 post 轮询）。
+            // 加超时上限（100×50ms=5s）：Service 起不来就放弃轮询，避免无限泄漏；
+            // 前台服务契约由 onStartCommand 的 action==null 分支兜底满足。
             android.os.Handler(context.mainLooper).post(object : Runnable {
+                var tries = 0
                 override fun run() {
                     val svc = instance
                     if (svc != null) {
                         svc.play(index, tracks, host, cookie)
-                    } else {
+                    } else if (tries++ < 100) {
                         android.os.Handler(context.mainLooper).postDelayed(this, 50)
                     }
                 }
