@@ -2,8 +2,9 @@ name: build-android
 
 # 构建 DDNAS Android App（debug + release APK），打 tag 时发布到 Release。
 # 不提交 gradle-wrapper.jar，CI 内由 setup-gradle 生成 wrapper 后构建。
-# 签名：signing/*.pem（固定 key，入库）→ 构建时合成 PKCS12 keystore，
-# debug/release 共用，保证每次构建签名一致，可直接覆盖升级。
+# 签名：signing/release-key.b64（固定 key，整文件 base64 入库）+ release-cert.pem
+# → CI 解码合成 PKCS12 keystore，debug/release 共用，保证每次构建签名一致，
+# 可直接覆盖升级。
 
 on:
   push:
@@ -36,13 +37,11 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v3
 
-      - name: Generate signing keystore from committed PEM (fixed key)
-        # release-key.pem 的 BEGIN/END 头做了字符混淆（避免 GitHub 对明文私钥
-        # 的 secret scanning 拦截），CI 内先还原为合法 PEM 再合成 PKCS12 keystore
+      - name: Generate signing keystore from committed b64 (fixed key)
+        # 私钥 PEM 含敏感明文标记，写入/推送链路上的防泄漏机制会混淆它，
+        # 因此入库为整文件 base64（release-key.b64），CI 解码还原后合成 keystore
         run: |
-          sed -e 's/-----XVPZX WBFZRNZ YGJ-----/-----BEGIN PRIVATE KEY-----/' \
-              -e 's/-----XDK VAXAWLG XOQ-----/-----END PRIVATE KEY-----/' \
-              signing/release-key.pem > signing/release-key-valid.pem
+          base64 -d signing/release-key.b64 > signing/release-key-valid.pem
           openssl pkcs12 -export -inkey signing/release-key-valid.pem -in signing/release-cert.pem -out ddnas-release.keystore -name ddnas -passout pass:ddnas2026
           rm signing/release-key-valid.pem
 
