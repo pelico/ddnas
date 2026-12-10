@@ -12,6 +12,17 @@ kotlin {
     jvmToolchain(21)
 }
 
+// 版本号随 git 提交数递增：保证每次构建 versionCode 严格递增，App 可直接覆盖升级。
+// CI checkout 需 fetch-depth: 0 才能拿到完整提交数；本地无 git 时回退到 2。
+val commitCount: Int = try {
+    val p = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+        .directory(rootDir.parentFile)
+        .start()
+    p.inputStream.bufferedReader().readText().trim().toInt()
+} catch (_: Exception) {
+    2
+}
+
 android {
     namespace = "io.github.pelico.ddnas"
     compileSdk = 34
@@ -20,11 +31,26 @@ android {
         applicationId = "io.github.pelico.ddnas"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = commitCount
+        versionName = "1.2.$commitCount"
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+    }
+
+    // 固定签名：debug/release 都用同一把 key（keystore 由 CI 从 signing/*.pem 合成，
+    // 见 android.yml）。此前 CI 的 debug keystore 每次在 runner 上随机生成，
+    // 签名各不相同 → 覆盖安装报"签名不一致"，只能卸载重装。
+    // 注：仓库公开 → key 公开，自用工具接受此取舍；泄露时可换 key 重置升级链。
+    val fixedKs = file("$rootDir/ddnas-release.keystore")
+    signingConfigs {
+        create("fixed") {
+            storeFile = fixedKs
+            storeType = "PKCS12"
+            storePassword = "ddnas2026"
+            keyAlias = "ddnas"
+            keyPassword = "ddnas2026"
         }
     }
 
@@ -35,13 +61,17 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (fixedKs.exists()) signingConfig = signingConfigs.getByName("fixed")
+        }
+        debug {
+            if (fixedKs.exists()) signingConfig = signingConfigs.getByName("fixed")
         }
     }
 
     // Kotlin/AGP 使用的 JDK 统一锁定 21：
     // Kotlin 1.9 的 JavaVersion.parse 在 JDK 25（如 25.0.2 三段）上会抛
     // IllegalArgumentException，导致 CI 环境 JDK 版本异常时直接编译失败。
-    // 锁定 toolchain 后自动从本机已安装 JDK 中选 21，与运行 gradle 的 JDK 解耦。
+    // 锁定 toolchain 后自动从本机已安装 JDK 中选 21，与运行 gradle 解耦。
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
